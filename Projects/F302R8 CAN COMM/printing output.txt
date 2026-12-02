@@ -1,0 +1,565 @@
+#include <Arduino.h>
+//#include "stm32f4xx_hal_can.h"
+#include <stdint.h>
+#define CANID_0 0x5FC
+#define CANID_1 0x5FD
+#define CANID_2 0x5FE
+#define CAN_RX_ID 0x5FC
+#define CAN_RX_Mask 0x7FC
+
+UART_HandleTypeDef hUart1;
+static void Uart1_Print(const char *s) {
+  HAL_UART_Transmit(&hUart1, (uint8_t*)s, strlen(s), HAL_MAX_DELAY);
+}
+
+static void Uart1_Println(const char *s) {
+  HAL_UART_Transmit(&hUart1, (uint8_t*)s, strlen(s), HAL_MAX_DELAY);
+  const char newline[3] = "\r\n";
+  HAL_UART_Transmit(&hUart1, (uint8_t*)newline, 2, HAL_MAX_DELAY);
+}
+
+
+CAN_FilterTypeDef canfilterconfig;
+CAN_HandleTypeDef lcan1;
+
+void SystemClock_Config(void);
+static void MX_CAN1_Init(void);
+void CAN_Error_Handler(void);
+void HAL_CAN_NPInit(CAN_HandleTypeDef* hcan);
+static void MX_USART1_UART_Init(void);
+
+CAN_TxHeaderTypeDef TxHeader;
+CAN_RxHeaderTypeDef RxHeader;
+uint32_t TxMailbox0,TxMailbox1, msg_Count=0;
+uint32_t now = 0, last_blink = 0, last_tx = 0;
+volatile uint32_t tx_irq_count = 0, rx_irq_count = 0;
+
+uint8_t TxData[8];
+uint8_t RxData[8];
+
+
+void setup() {
+    HAL_Init();
+    
+
+    
+    // LED setup for debug - blink to show code is running
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    GPIO_InitTypeDef led;
+    led.Pin = GPIO_PIN_13;  // PB13 = LED
+    led.Mode = GPIO_MODE_OUTPUT_PP;
+    led.Pull = GPIO_NOPULL;
+    led.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &led);
+    
+    // Blink 3 times to show we're alive
+   Uart1_Println("Blinking LED...");
+    for(int i=0; i<3; i++) {
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_13, GPIO_PIN_SET);
+        HAL_Delay(200);
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_13, GPIO_PIN_RESET);
+        HAL_Delay(200);
+    }
+    delay(1000);
+    // Configure system clocks FIRST
+    SystemClock_Config();
+    HAL_CAN_NPInit(&lcan1);
+    // Initialize USART1 BEFORE any MySerial.print/Println calls
+    MX_USART1_UART_Init();
+    delay(2000);
+   Uart1_Println("serial is working");
+  
+    MX_CAN1_Init();
+    //MySerial.print("HAL CAN state after init: ");
+    {
+      char buf[16];
+      snprintf(buf, sizeof(buf), "%d", HAL_CAN_GetState(&lcan1));
+     Uart1_Println(buf);
+    }
+   Uart1_Println("CAN init done :)");
+    
+  // Configure CAN filter - accept all IDs into FIFO0 (32-bit mask mode)
+    canfilterconfig.FilterActivation = CAN_FILTER_ENABLE;
+    canfilterconfig.FilterBank = 0;
+    canfilterconfig.FilterFIFOAssignment = CAN_RX_FIFO0;
+    canfilterconfig.FilterIdHigh = 0x0000;      // Must be set explicitly
+    canfilterconfig.FilterIdLow = 0x0000;
+    canfilterconfig.FilterMaskIdHigh = 0x0000;  // Must be set explicitly - 0 = accept all
+    canfilterconfig.FilterMaskIdLow = 0x0000;   // 0 = accept all
+    canfilterconfig.FilterMode = CAN_FILTERMODE_IDMASK;
+    canfilterconfig.FilterScale = CAN_FILTERSCALE_32BIT;  // Changed to 32BIT for proper mask
+    canfilterconfig.SlaveStartFilterBank = 13; 
+
+        HAL_StatusTypeDef ConfigResult = HAL_CAN_ConfigFilter(&lcan1, &canfilterconfig);
+        if (ConfigResult != HAL_OK)
+        {
+       // MySerial.print("CAN Config Failed! Error code: ");
+        {
+          char buf[32];
+          snprintf(buf, sizeof(buf), "%d", ConfigResult);
+         Uart1_Println(buf);
+        }
+        Uart1_Print("CAN Error: ");
+        {
+          char buf[32];
+          snprintf(buf, sizeof(buf), "0x%lX", HAL_CAN_GetError(&lcan1));
+         Uart1_Println(buf);
+        }
+        delay(500);
+        CAN_Error_Handler();
+        }
+        delay(200);
+
+        // Debug: check CAN state right before starting
+        {
+          char buf[32];
+          Uart1_Print("Before start - CAN MCR: 0x");
+          snprintf(buf, sizeof(buf), "%lX", CAN1->MCR);
+         Uart1_Println(buf);
+          Uart1_Print("Before start - CAN MSR: 0x");
+          snprintf(buf, sizeof(buf), "%lX", CAN1->MSR);
+         Uart1_Println(buf);
+        }
+
+        HAL_StatusTypeDef StartResult = HAL_CAN_Start(&lcan1);
+        if (StartResult != HAL_OK)
+        {
+        {
+          char buf[32];
+          Uart1_Print("CAN start Failed! Error code: ");
+          snprintf(buf, sizeof(buf), "%d", StartResult);
+         Uart1_Println(buf);
+          Uart1_Print("CAN Error: ");
+          snprintf(buf, sizeof(buf), "0x%lX", HAL_CAN_GetError(&lcan1));
+         Uart1_Println(buf);
+          Uart1_Print("After start - CAN MCR: 0x");
+          snprintf(buf, sizeof(buf), "%lX", CAN1->MCR);
+         Uart1_Println(buf);
+          Uart1_Print("After start - CAN MSR: 0x");
+          snprintf(buf, sizeof(buf), "%lX", CAN1->MSR);
+         Uart1_Println(buf);
+        }
+        delay(500);
+        CAN_Error_Handler();
+    } else {
+ Uart1_Println("CAN started successfully!");
+    }
+
+
+    delay(500);
+    //*****************************************************Interrupts management *****************************************************
+   
+    // Disable ALL CAN TX interrupts at hardware level to prevent deadlock
+    HAL_NVIC_DisableIRQ(CAN_TX_IRQn);
+    CAN1->IER &= ~(CAN_IER_TMEIE);  // Disable transmit mailbox empty interrupt
+    Uart1_Println("TX interrupts DISABLED");
+    
+    HAL_CAN_ActivateNotification(
+            &lcan1,
+            CAN_IT_RX_FIFO0_MSG_PENDING
+            );
+    
+   Uart1_Println("CAN RX notifications activated");
+   
+   // Diagnostic: Check CAN interrupt enable register
+   {
+     char buf[64];
+     snprintf(buf, sizeof(buf), "CAN1->IER: 0x%08lX", CAN1->IER);
+     Uart1_Println(buf);
+     snprintf(buf, sizeof(buf), "CAN1->RF0R: 0x%08lX", CAN1->RF0R);
+     Uart1_Println(buf);
+     if (CAN1->IER & CAN_IER_FMPIE0) {
+       Uart1_Println("FMPIE0 bit SET (RX FIFO0 interrupt enabled)");
+     } else {
+       Uart1_Println("FMPIE0 bit NOT SET - RX interrupts disabled!");
+     }
+   }
+
+}
+void HAL_CAN_NPInit(CAN_HandleTypeDef* hcan)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+    __HAL_RCC_CAN1_CLK_ENABLE();
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+
+    /**CAN1 GPIO Configuration
+    PA11     ------> CAN1_RX (AF9)
+    PA12     ------> CAN1_TX (AF9)
+    */
+    GPIO_InitStruct.Pin = GPIO_PIN_11|GPIO_PIN_12;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF9_CAN;  // Correct alternate function for STM32F302
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);  // Changed to GPIOA (PA11/PA12 are typical CAN pins)
+      
+
+    /**USART2 GPIO Configuration    
+    PA10     ------> USART2_RX (AF8)
+    PA9     ------> USART2_TX (AF8)
+    */
+    GPIO_InitStruct.Pin = GPIO_PIN_10|GPIO_PIN_9;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF7_USART1;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  
+
+
+    /* CAN1 interrupt Init */
+    // NOTE: TX interrupt DISABLED - causes hang/storm in loopback mode
+    // Do NOT enable CAN_TX_IRQn - it conflicts with polled transmission
+    // HAL_NVIC_SetPriority(CAN_TX_IRQn, 0, 0);
+    // HAL_NVIC_EnableIRQ(CAN_TX_IRQn);
+    
+    // RX interrupts set to lower priority than default to avoid preempting UART
+    HAL_NVIC_SetPriority(CAN_RX0_IRQn, 2, 0);
+    HAL_NVIC_EnableIRQ(CAN_RX0_IRQn);
+    HAL_NVIC_SetPriority(CAN_RX1_IRQn, 2, 0);
+    HAL_NVIC_EnableIRQ(CAN_RX1_IRQn);
+    HAL_NVIC_SetPriority(CAN_SCE_IRQn, 2, 0);
+    HAL_NVIC_EnableIRQ(CAN_SCE_IRQn);
+
+
+}
+
+// HAL UART MSP Init - enables Uart1 clock and configures GPIO for Uart1
+extern "C" void HAL_UART_MspInit(UART_HandleTypeDef* huart)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  if(huart->Instance==USART1)
+  {
+    /* Peripheral clock enable */
+    __HAL_RCC_USART1_CLK_ENABLE();
+  
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    /**USART1 GPIO Configuration    
+    PA10     ------> USART1_RX (AF7)
+    PA9      ------> USART1_TX (AF7)
+    */
+    GPIO_InitStruct.Pin = GPIO_PIN_10|GPIO_PIN_9;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF7_USART1;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  }
+}
+
+static void MX_USART1_UART_Init(void)
+{
+  hUart1.Instance = USART1;
+  hUart1.Init.BaudRate = 115200;
+  hUart1.Init.WordLength = UART_WORDLENGTH_8B;
+  hUart1.Init.StopBits = UART_STOPBITS_1;
+  hUart1.Init.Parity = UART_PARITY_NONE;
+  hUart1.Init.Mode = UART_MODE_TX_RX;
+  hUart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  hUart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&hUart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+static void MX_CAN1_Init(void)
+{
+ Uart1_Println("CAN init Starting......");
+    {
+      char buf[32];
+      Uart1_Print("RCC->APB1ENR: 0x");
+      snprintf(buf, sizeof(buf), "%lX", RCC->APB1ENR);
+     Uart1_Println(buf);
+      if (RCC->APB1ENR & RCC_APB1ENR_CANEN) {
+       Uart1_Println("CAN1 clock ENABLED in RCC");
+      } else {
+       Uart1_Println("CAN1 clock NOT enabled in RCC");
+      }
+    }
+
+    lcan1.Instance = CAN1;
+    lcan1.Init.Prescaler = 2;  // Prescaler for 36 MHz APB1 clock
+    lcan1.Init.Mode = CAN_MODE_LOOPBACK;  // Pure loopback mode
+    lcan1.Init.SyncJumpWidth = CAN_SJW_1TQ;
+    lcan1.Init.TimeSeg1 = CAN_BS1_2TQ;  // Sample point at ~79%
+    lcan1.Init.TimeSeg2 = CAN_BS2_5TQ;   // Total: 1 + 10 + 3 = 14 TQ
+    lcan1.Init.TimeTriggeredMode = DISABLE;
+    lcan1.Init.AutoBusOff = DISABLE;
+    lcan1.Init.AutoWakeUp = DISABLE;
+    lcan1.Init.AutoRetransmission = DISABLE;  // Match typical CubeMX config 
+    lcan1.Init.ReceiveFifoLocked = DISABLE;
+    lcan1.Init.TransmitFifoPriority = DISABLE;
+  
+ Uart1_Println("Calling HAL_CAN_Init...");
+  HAL_StatusTypeDef initResult = HAL_CAN_Init(&lcan1);
+  if (initResult != HAL_OK)
+  {
+    char buf[32];
+    Uart1_Print("CAN init Failed! Error code: ");
+    snprintf(buf, sizeof(buf), "%d", initResult);
+   Uart1_Println(buf);
+    Uart1_Print("CAN Error: ");
+    snprintf(buf, sizeof(buf), "0x%lX", HAL_CAN_GetError(&lcan1));
+   Uart1_Println(buf);
+    delay(500);
+    CAN_Error_Handler();
+  }
+ Uart1_Println("CAN init SUCCESS!");
+  
+
+
+}
+void CAN_Error_Handler(void)
+{
+  __disable_irq();
+  while (1)
+  {
+   Uart1_Println("In the error loop");
+  }
+
+}
+
+//*************************************************TX CALLBACKS***********************************************
+// NOTE: No UART in callbacks - prevents deadlock with main loop UART usage
+
+void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef *hcan)
+{
+    Uart1_Println("HAL_CAN_TxMailbox0CompleteCallback");
+}
+
+void HAL_CAN_TxMailbox1CompleteCallback(CAN_HandleTypeDef *hcan)
+{
+    Uart1_Println("HAL_CAN_TxMailbox1CompleteCallback");
+}
+
+void HAL_CAN_TxMailbox2CompleteCallback(CAN_HandleTypeDef *hcan)
+{
+    Uart1_Println("HAL_CAN_TxMailbox2CompleteCallback");
+}
+
+void HAL_CAN_TxMailbox0AbortCallback(CAN_HandleTypeDef *hcan)
+{
+  Uart1_Println("HAL_CAN_TxMailbox0AbortCallback");
+}
+
+void HAL_CAN_TxMailbox1AbortCallback(CAN_HandleTypeDef *hcan)
+{
+  Uart1_Println("HAL_CAN_TxMailbox1AbortCallback");
+}
+
+void HAL_CAN_TxMailbox2AbortCallback(CAN_HandleTypeDef *hcan)
+{
+  Uart1_Println("HAL_CAN_TxMailbox2AbortCallback");
+}
+//*************************************************RX CALLBACKS***********************************************
+void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
+{
+  rx_irq_count++;
+  // REMOVED UART from callback - causes corruption with main loop UART usage
+  // Uart1_Println("HAL_CAN_RxFifo0MsgPendingCallback");
+
+    if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &RxHeader, RxData) == HAL_OK) {
+        // Message received successfully - just increment counter
+        // DO NOT use UART in interrupt context - causes corruption
+        msg_Count++;
+  }
+
+}
+void HAL_CAN_RxFifo0FullCallback(CAN_HandleTypeDef *hcan)
+{
+   Uart1_Println("HAL_CAN_RxFifo0FullCallback");
+}
+
+void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef *hcan)
+{
+   Uart1_Println("1HAL_CAN_RxFifo1MsgPendingCallback");
+}
+
+void HAL_CAN_RxFifo1FullCallback(CAN_HandleTypeDef *hcan)
+{
+   Uart1_Println("HAL_CAN_RxFifo1FullCallback");
+}
+
+void HAL_CAN_SleepCallback(CAN_HandleTypeDef *hcan)
+{
+   Uart1_Println("HAL_CAN_SleepCallback");
+}
+
+void HAL_CAN_WakeUpFromRxMsgCallback(CAN_HandleTypeDef *hcan)
+{
+  Uart1_Println("HAL_CAN_WakeUpFromRxMsgCallback");
+}
+
+void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *hcan)
+{
+   Uart1_Println("HAL_CAN_ErrorCallback");
+}
+
+
+
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+  /** Initializes the RCC Oscillators according to the specified parameters
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+  RCC_OscInitStruct.HSEState = RCC_HSE_BYPASS;
+  RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL4;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Initializes the CPU, AHB and APB buses clocks
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_USART1;
+  PeriphClkInit.Usart1ClockSelection = RCC_USART1CLKSOURCE_PCLK1;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+// void Error_Handler(void)
+// {
+//   /* USER CODE BEGIN Error_Handler_Debug */
+//   /* User can add his own implementation to report the HAL error return state */
+//   __disable_irq();
+//   while (1)
+//   {
+//   }
+//   /* USER CODE END Error_Handler_Debug */
+// }
+void loop() {
+   now = HAL_GetTick();
+
+  // Send once per second
+  if (now - last_tx >= 2000) {
+    // Disable interrupts FIRST, before any UART or CAN operations
+    __disable_irq();
+    
+    Uart1_Println("=== TX START ===");
+    
+    TxHeader.DLC = 4;
+    TxHeader.IDE = CAN_ID_STD;
+    TxHeader.RTR = CAN_RTR_REMOTE;
+    TxHeader.StdId = CANID_1;
+    TxHeader.TransmitGlobalTime = DISABLE;
+   
+    HAL_StatusTypeDef result1 = HAL_CAN_AddTxMessage(&lcan1, &TxHeader, NULL, &TxMailbox0);
+    
+    TxHeader.DLC = 4;
+    TxHeader.ExtId = 0;
+    TxHeader.IDE = CAN_ID_STD;
+    TxHeader.RTR = CAN_RTR_DATA;
+    TxHeader.StdId = CANID_0;
+
+    HAL_StatusTypeDef result2 = HAL_CAN_AddTxMessage(&lcan1, &TxHeader, (uint8_t*) &now, &TxMailbox1);
+    
+    // Print results while interrupts still disabled
+    if (result1 != HAL_OK) {
+      Uart1_Println("TX1 FAILED");
+    } else {
+      Uart1_Println("TX1: Remote Frame sent");
+    }
+    
+    if (result2 != HAL_OK) {
+      Uart1_Println("TX2 FAILED");
+    } else {
+      Uart1_Println("TX2: Data Frame sent");
+    }
+    
+    // Print interrupt counts
+    char buf[64];
+    snprintf(buf, sizeof(buf), "IRQ counts: TX=%lu RX=%lu MSG=%lu", tx_irq_count, rx_irq_count, msg_Count);
+    Uart1_Println(buf);
+    
+    // Diagnostic: Check FIFO status after transmission
+    snprintf(buf, sizeof(buf), "CAN1->RF0R: 0x%08lX (FMP=%lu)", CAN1->RF0R, CAN1->RF0R & 0x3);
+    Uart1_Println(buf);
+    snprintf(buf, sizeof(buf), "CAN1->TSR: 0x%08lX", CAN1->TSR);
+    Uart1_Println(buf);
+    
+    // Check NVIC state for CAN_RX0_IRQn
+    uint32_t irq_num = CAN_RX0_IRQn;
+    uint32_t iser_val = NVIC->ISER[irq_num / 32];
+    uint32_t bit_pos = irq_num % 32;
+    snprintf(buf, sizeof(buf), "CAN_RX0_IRQn=%lu, NVIC ISER bit %lu: %s", 
+             irq_num, bit_pos, (iser_val & (1 << bit_pos)) ? "ENABLED" : "DISABLED");
+    Uart1_Println(buf);
+    
+    // Check if interrupt is pending in NVIC
+    snprintf(buf, sizeof(buf), "NVIC pending: %s", 
+             (NVIC->ISPR[irq_num/32] & (1 << bit_pos)) ? "YES" : "NO");
+    Uart1_Println(buf);
+    
+    // Manually read messages from FIFO
+    if ((CAN1->RF0R & 0x3) > 0) {
+      Uart1_Println("** Messages in FIFO - manually reading **");
+      while ((CAN1->RF0R & 0x3) > 0) {
+        if (HAL_CAN_GetRxMessage(&lcan1, CAN_RX_FIFO0, &RxHeader, RxData) == HAL_OK) {
+          msg_Count++;
+          snprintf(buf, sizeof(buf), "RX#%lu: ID=0x%03lX DLC=%lu Data=%02X%02X%02X%02X",
+                   msg_Count, RxHeader.StdId, RxHeader.DLC,
+                   RxData[0], RxData[1], RxData[2], RxData[3]);
+          Uart1_Println(buf);
+        }
+      }
+    }
+    
+    // Re-enable interrupts ONLY AFTER all UART operations complete
+    __enable_irq();
+    
+    last_tx = now;
+    
+
+}
+}
+
+// CAN Interrupt Handlers - Required for callbacks to work
+extern "C" void CAN1_TX_IRQHandler(void)
+{
+    tx_irq_count++;
+    // Disabled to prevent interrupt storm in loopback mode
+    // Clear any pending TX interrupt flags manually
+    if (CAN1->TSR & (CAN_TSR_RQCP0 | CAN_TSR_RQCP1 | CAN_TSR_RQCP2)) {
+        CAN1->TSR |= (CAN_TSR_RQCP0 | CAN_TSR_RQCP1 | CAN_TSR_RQCP2);  // Clear flags
+    }
+    // Do NOT call HAL_CAN_IRQHandler - causes storm
+    // HAL_CAN_IRQHandler(&lcan1);
+}
+
+extern "C" void CAN1_RX0_IRQHandler(void)
+{
+    rx_irq_count++;
+    HAL_CAN_IRQHandler(&lcan1);
+}
+
+extern "C" void CAN1_RX1_IRQHandler(void)
+{
+    rx_irq_count++;
+    HAL_CAN_IRQHandler(&lcan1);
+}
+
+extern "C" void CAN1_SCE_IRQHandler(void)
+{
+    HAL_CAN_IRQHandler(&lcan1);
+}

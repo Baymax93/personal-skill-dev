@@ -1,0 +1,69 @@
+
+enum MotorParam : uint8_t {
+  MOTOR_PARAM_VELOCITY = 1,
+  // add more later
+};
+
+static HAL_StatusTypeDef SendMotorPDO(uint8_t motor_id,
+                                      MotorParam param,
+                                      int32_t value)
+{
+  CAN_TxHeaderTypeDef header;
+  header.IDE = CAN_ID_STD;
+  header.RTR = CAN_RTR_DATA;
+  header.StdId = CANID_1;    // e.g. 0x5FD: common command ID for all motors
+  header.DLC = 8;
+  header.TransmitGlobalTime = DISABLE;
+
+  uint8_t data[8];
+  data[0] = motor_id;
+  data[1] = (uint8_t)param;
+  data[2] = (uint8_t)((value >> 24) & 0xFF);
+  data[3] = (uint8_t)((value >> 16) & 0xFF);
+  data[4] = (uint8_t)((value >> 8)  & 0xFF);
+  data[5] = (uint8_t)( value        & 0xFF);
+  data[6] = 0;
+  data[7] = 0;
+
+  uint32_t mailbox;
+  return HAL_CAN_AddTxMessage(&lcan1, &header, data, &mailbox);
+}
+
+/ motor 1 velocity = 1000
+SendMotorPDO(1, MOTOR_PARAM_VELOCITY, 1000);
+// motor 2 velocity = 2000
+SendMotorPDO(2, MOTOR_PARAM_VELOCITY, 2000);
+// motor 3 velocity = -500
+SendMotorPDO(3, MOTOR_PARAM_VELOCITY, -500);
+ ______________
+|Receving side |
+|______________|
+
+
+#define MY_MOTOR_ID  2   // this node is motor 2
+
+void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
+{
+  if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &RxHeader, RxData) != HAL_OK) {
+    return;
+  }
+
+  if (RxHeader.IDE == CAN_ID_STD && RxHeader.StdId == CANID_1 && RxHeader.DLC == 8) {
+    uint8_t motor_id = RxData[0];
+    uint8_t param    = RxData[1];
+    int32_t value    = (int32_t)((RxData[2] << 24) |
+                                 (RxData[3] << 16) |
+                                 (RxData[4] << 8)  |
+                                 (RxData[5]));
+
+    if (motor_id != MY_MOTOR_ID) {
+      // command is for another motor
+      return;
+    }
+
+    if (param == MOTOR_PARAM_VELOCITY) {
+      // apply value as target velocity for this motor
+      // set_target_velocity(value);
+    }
+  }
+}
